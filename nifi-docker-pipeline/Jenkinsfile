@@ -1,0 +1,93 @@
+pipeline {
+  agent any
+
+  parameters {
+    string(name: 'NIFI_VERSION', defaultValue: '1.26.0', description: 'NiFi version to build')
+    string(name: 'DOCKERHUB_USER', defaultValue: 'kiyaye1', description: 'Docker Hub username')
+    string(name: 'IMAGE_TAG', defaultValue: '1.26.0', description: 'Docker image tag')
+  }
+
+  environment {
+    IMAGE_NAME = "${params.DOCKERHUB_USER}/nifi-custom"
+    FULL_TAG = "${IMAGE_NAME}:${params.IMAGE_TAG}"
+  }
+
+  stages {
+    stage('Clean Workspace') {
+      steps {
+        cleanWs()
+      }
+    }
+
+    stage('Checkout NiFi') {
+      steps {
+        sh """
+          git clone https://github.com/apache/nifi.git
+          cd nifi
+          git checkout rel/nifi-${params.NIFI_VERSION}
+        """
+      }
+    }
+
+    stage('Build NiFi') {
+      steps {
+        dir("nifi/nifi-assembly") {
+          script {
+            def status = sh(script: 'mvn clean install -Passembly -DskipTests', returnStatus: true)
+            if (status != 0) {
+              error("Maven build failed with exit code: ${status}")
+            } else {
+              echo "Maven build succeeded."
+            }
+          }
+        }
+      }
+    }
+
+    stage('Prepare Docker Context') {
+      steps {
+        script {
+          def zipFile = "nifi/nifi-assembly/target/nifi-${params.NIFI_VERSION}-bin.zip"
+          def zipExists = fileExists(zipFile)
+
+          if (!zipExists) {
+            error "Expected NiFi ZIP file not found at ${zipFile}. Build may have failed."
+          }
+
+          sh """
+            mkdir -p docker
+            cp ${zipFile} docker/
+          """
+        }
+      }
+    }
+
+    stage('Build & Push Docker Image') {
+      steps {
+        withCredentials([usernamePassword(credentialsId: 'dockerhub-creds', usernameVariable: 'DH_USER', passwordVariable: 'DH_PASS')]) {
+          dir('docker') {
+            sh '''
+              docker version >/dev/null 2>&1 || { echo "Docker daemon unreachable"; exit 1; }
+
+              docker pull eclipse-temurin:17-jre-jammy
+
+              echo "$DH_PASS" | docker login --username "$DH_USER" --password-stdin
+
+              docker build --build-arg NIFI_ZIP=nifi-${NIFI_VERSION}-bin.zip -t $FULL_TAG .
+              docker push $FULL_TAG
+            '''
+          }
+        }
+      }
+    }
+  }
+
+  post {
+    success {
+      echo "Successfully built and pushed NiFi Docker image: ${env.FULL_TAG}"
+    }
+    failure {
+      echo "Pipeline failed."
+    }
+  }
+}
